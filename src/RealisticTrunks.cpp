@@ -16,13 +16,14 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "main.h"
 #include "VehicleTable.h"
 
-#define MOD_VERSION "1.0.0"
+#define MOD_VERSION "1.0.1"
 
 namespace {
 
@@ -66,7 +67,9 @@ struct Guid {
     uint64_t high = 0, low = 0;
 };
 
-// Offsets into game_scarlett_master.exe. The bytes make sure we're on the right build.
+constexpr uint32_t GAME_BUILD = 1794606036; // PE timestamp of 1.0.2.1
+
+// Offsets into game_scarlett_master.exe, with the first bytes each function should have.
 constexpr uintptr_t RVA_ITEM_DATABASE_PTR = 0x0ABB75A0;
 constexpr uintptr_t RVA_LOOKUP_ITEM       = 0x0138C5C0;
 
@@ -450,46 +453,88 @@ void RestoreAll() {
     }
 }
 
+std::string Hex(const uint8_t (&bytes)[16]) {
+    char text[16 * 3 + 1] = {};
+    for (int i = 0; i < 16; ++i) snprintf(text + i * 3, 4, "%02X ", bytes[i]);
+    return Trim(text);
+}
+
+bool StartsWithJump(const uint8_t (&code)[16]) {
+    if (code[0] == 0xE9 || code[0] == 0xEB || (code[0] == 0xFF && code[1] == 0x25)) return true;
+    // mov reg, address; jmp reg
+    const uint8_t* jump = code + (code[10] == 0x41 ? 11 : 10);
+    return (code[0] & 0xFE) == 0x48 && (code[1] & 0xF8) == 0xB8 && jump[0] == 0xFF && (jump[1] & 0xF8) == 0xE0;
+}
+
+// Some runners and mods put a jump of their own at the start of a function. It can still be called and hooked, so that's
+// fine. Anything else we don't know, so leave the game alone.
+bool CheckFunction(const char* name, const uint8_t* address, const uint8_t (&expected)[16], uint8_t (&bytes)[16]) {
+    if (!Read(address, bytes)) {
+        LogLine("Couldn't read the %s function.", name);
+        return false;
+    }
+    if (memcmp(bytes, expected, sizeof(bytes)) == 0) return true;
+    bool ok = StartsWithJump(bytes);
+    LogLine("The runner or another mod changed the %s function%s. Found %s, expected %s.", name,
+            ok ? ", using it anyway" : "", Hex(bytes).c_str(), Hex(expected).c_str());
+    return ok;
+}
+
 bool InstallHooks() {
     size_t size = 0;
     uint8_t* base = static_cast<uint8_t*>(getGameImage(&size));
     if (!base) return false;
-    auto matches = [base](uintptr_t rva, const uint8_t (&expected)[16]) {
-        uint8_t bytes[16] = {};
-        return Read(base + rva, bytes) && memcmp(bytes, expected, sizeof(bytes)) == 0;
-    };
-    auto hook = [base](uintptr_t rva, const uint8_t (&expected)[16], auto* detour, auto& original) {
-        return hookInstall(g_module, base + rva, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original),
-                           expected, sizeof(expected)) > 0;
-    };
-
-    if (!matches(RVA_SCRIPT_ARRAY_SET, EXPECTED_SCRIPT_ARRAY_SET) || !matches(RVA_MODEL_ENTRY, EXPECTED_MODEL_ENTRY) ||
-        !matches(RVA_VEHICLE_TRUNK_CONTAINER, EXPECTED_TRUNK_CONTAINER)) {
+    if (getGameVersion() != GAME_BUILD) {
+        LogLine("Wrong game build. Realistic Trunks needs 1.0.2.1 (%u).", GAME_BUILD);
         return false;
     }
-    g_scriptArraySet = reinterpret_cast<ScriptArraySetFn>(base + RVA_SCRIPT_ARRAY_SET);
-    g_modelEntry = reinterpret_cast<ModelEntryFn>(base + RVA_MODEL_ENTRY);
-    g_trunkContainer = reinterpret_cast<TrunkContainerFn>(base + RVA_VEHICLE_TRUNK_CONTAINER);
 
-    return hook(RVA_INNER_HAS_SLOT_COUNT, EXPECTED_HAS_SLOT_COUNT, HookHasSlotCount, g_origHasSlotCount) &&
-           hook(RVA_INNER_HAS_SLOT_INFO, EXPECTED_HAS_SLOT_INFO, HookHasSlotInfo, g_origHasSlotInfo) &&
-           hook(RVA_INNER_COMPATIBLE_SLOTS, EXPECTED_COMPATIBLE_SLOTS, HookCompatibleSlots, g_origCompatibleSlots) &&
-           hook(RVA_INNER_GET_INVENTORY_ITEM, EXPECTED_GET_INVENTORY_ITEM, HookGetInventoryItem, g_origGetInventoryItem) &&
-           hook(RVA_VEHICLE_TRUNK_CAPACITY, EXPECTED_TRUNK_CAPACITY, HookTrunkCapacity, g_origTrunkCapacity);
+    auto find = [base](const char* name, uintptr_t rva, const uint8_t (&expected)[16], auto& function) {
+        uint8_t bytes[16] = {};
+        if (!CheckFunction(name, base + rva, expected, bytes)) return false;
+        function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(base + rva);
+        return true;
+    };
+    auto hook = [base](const char* name, uintptr_t rva, const uint8_t (&expected)[16], auto* detour, auto& original) {
+        uint8_t bytes[16] = {};
+        if (!CheckFunction(name, base + rva, expected, bytes)) return false;
+        if (hookInstall(g_module, base + rva, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original), bytes,
+                        sizeof(bytes)) > 0) {
+            return true;
+        }
+        LogLine("Couldn't hook the %s function. Another mod is using it, or Realistic Trunks is installed twice.", name);
+        return false;
+    };
+
+    return find("script array", RVA_SCRIPT_ARRAY_SET, EXPECTED_SCRIPT_ARRAY_SET, g_scriptArraySet) &&
+           find("model entry", RVA_MODEL_ENTRY, EXPECTED_MODEL_ENTRY, g_modelEntry) &&
+           find("trunk container", RVA_VEHICLE_TRUNK_CONTAINER, EXPECTED_TRUNK_CONTAINER, g_trunkContainer) &&
+           hook("slot count", RVA_INNER_HAS_SLOT_COUNT, EXPECTED_HAS_SLOT_COUNT, HookHasSlotCount, g_origHasSlotCount) &&
+           hook("slot info", RVA_INNER_HAS_SLOT_INFO, EXPECTED_HAS_SLOT_INFO, HookHasSlotInfo, g_origHasSlotInfo) &&
+           hook("compatible slots", RVA_INNER_COMPATIBLE_SLOTS, EXPECTED_COMPATIBLE_SLOTS, HookCompatibleSlots,
+                g_origCompatibleSlots) &&
+           hook("inventory item", RVA_INNER_GET_INVENTORY_ITEM, EXPECTED_GET_INVENTORY_ITEM, HookGetInventoryItem,
+                g_origGetInventoryItem) &&
+           hook("trunk capacity", RVA_VEHICLE_TRUNK_CAPACITY, EXPECTED_TRUNK_CAPACITY, HookTrunkCapacity,
+                g_origTrunkCapacity);
 }
 
 void ScriptMain() {
     g_baseDir = ModuleDir(g_module);
     g_logPath = g_baseDir + "\\RealisticTrunks.log";
     DeleteFileA(g_logPath.c_str());
-    LogLine("Realistic Trunks " MOD_VERSION);
+    char runner[256] = {};
+    getLayerName(runner, sizeof(runner));
+    uint32_t viceHook = getHookVersion();
+    LogLine("Realistic Trunks " MOD_VERSION ", ViceHook %u.%u.%u, game build %u, %s", viceHook >> 16,
+            (viceHook >> 8) & 0xFF, viceHook & 0xFF, getGameVersion(), runner);
     LoadConfig();
 
     if (!g_enabled) {
         LogLine("Turned off in RealisticTrunks.ini.");
         showNotification("Realistic Trunks is off");
     } else if (!InstallHooks()) { // before the patches, or every car would get 25 bags
-        LogLine("Couldn't hook the game. This version needs build 1.0.2.1.");
+        LogLine("Realistic Trunks is off. If you report this, please send this file and ViceHook.log.");
         showNotification("Realistic Trunks couldn't start, see RealisticTrunks.log");
     } else if (!ApplyPatches()) {
         showNotification("Realistic Trunks couldn't start, see RealisticTrunks.log");

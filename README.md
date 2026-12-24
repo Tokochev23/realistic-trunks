@@ -25,9 +25,9 @@ The extra bags only fit while the mod is running. Take them out of your vehicles
 
 Requires game build 1.0.2.1 and [ViceHook](https://github.com/0x000NULL/vicehook/releases) 0.31.0 or newer. Grab whichever file matches your setup from the [latest release](https://github.com/Tokochev23/realistic-trunks/releases/latest):
 
-- `RealisticTrunks.asi` for manual installs or launchers. Put it in the same folder as `ViceHook.dll`.
-- `RealisticTrunks-1.0.0-vicehook.zip` for ViceHook's installer. Drop it on `install.bat`.
-- `RealisticTrunks-1.0.0-overshee.zip` for Overshee. Check your Overshee settings and make sure the runner's mods folder is the one containing `ViceHook.dll`.
+- `RealisticTrunks.asi` for manual installs or launchers. Put it in the same folder as `ViceHook.dll`. That's the mods folder of your runner (VODKA, LarpCity...), not the game folder.
+- `RealisticTrunks-1.0.1-vicehook.zip` for ViceHook's installer. Drop it on `install.bat`.
+- `RealisticTrunks-1.0.1-overshee.zip` for Overshee. Check your Overshee settings and make sure the runner's mods folder is the one containing `ViceHook.dll`.
 
 ## Changing the numbers
 
