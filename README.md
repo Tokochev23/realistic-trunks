@@ -23,11 +23,12 @@ The extra bags only fit while the mod is running. Take them out of your vehicles
 
 ## Installing
 
-Requires game build 1.0.2.1 and [ViceHook](https://github.com/0x000NULL/vicehook/releases) 0.31.0 or newer. Grab whichever file matches your setup from the [latest release](https://github.com/Tokochev23/realistic-trunks/releases/latest):
+Requires game build 1.0.2.1 and either [ViceHook](https://github.com/0x000NULL/vicehook/releases) 0.31.0+ or [VISE](https://github.com/letilav0/VISE/releases) (with its ViceHook compatibility layer). Grab whichever file matches your setup from the [latest release](https://github.com/Tokochev23/realistic-trunks/releases/latest):
 
 - `RealisticTrunks.asi` for manual installs or launchers. Put it in the same folder as `ViceHook.dll`. That's the mods folder of your runner (VODKA, LarpCity...), not the game folder.
-- `RealisticTrunks-1.0.1-vicehook.zip` for ViceHook's installer. Drop it on `install.bat`.
-- `RealisticTrunks-1.0.1-overshee.zip` for Overshee. Check your Overshee settings and make sure the runner's mods folder is the one containing `ViceHook.dll`.
+- **VISE** (with VISE's ViceHook compatibility layer): put `RealisticTrunks.asi` in VISE's `plugins` folder.
+- `RealisticTrunks-1.0.2-vicehook.zip` for ViceHook's installer. Drop it on `install.bat`.
+- `RealisticTrunks-1.0.2-overshee.zip` for Overshee. Check your Overshee settings and make sure the runner's mods folder is the one containing `ViceHook.dll`.
 
 ## Changing the numbers
 
@@ -328,7 +329,7 @@ Delete the `.ini` to reset back to the defaults. If you use Overshee, keep a cop
 
 ## If something breaks
 
-Open an issue with the vehicle name and attach `RealisticTrunks.log` and `ViceHook.log` from your mods folder.
+Open an issue with the vehicle name and attach `RealisticTrunks.log` and `ViceHook.log` (or `vise.log` if you use VISE).
 
 ## Building
 
@@ -341,4 +342,4 @@ build.bat
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Rockstar Games or Take-Two Interactive.
+[MIT](LICENSE). Bundles [MinHook](src/minhook/LICENSE.txt) (BSD-2-Clause). Not affiliated with Rockstar Games or Take-Two Interactive.

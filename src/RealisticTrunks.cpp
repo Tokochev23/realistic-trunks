@@ -22,8 +22,9 @@
 
 #include "main.h"
 #include "VehicleTable.h"
+#include "minhook/include/MinHook.h"
 
-#define MOD_VERSION "1.0.1"
+#define MOD_VERSION "1.0.2"
 
 namespace {
 
@@ -142,6 +143,21 @@ std::string g_baseDir;
 std::string g_logPath;
 bool g_enabled = true;
 std::unordered_map<uint64_t, int> g_modelLimits; // must not change once the hooks are in
+
+std::vector<int> g_vhHookIds;
+std::vector<void*> g_mhHookTargets;
+bool g_mhInitialized = false;
+std::atomic<uint32_t> g_callsInFlight{0};
+
+struct DetourGuard {
+    bool tracked;
+    DetourGuard() noexcept : tracked(g_mhInitialized) {
+        if (tracked) g_callsInFlight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~DetourGuard() noexcept {
+        if (tracked) g_callsInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
 
 SRWLOCK g_trunkLimitLock = SRWLOCK_INIT;
 std::unordered_map<uint64_t, int> g_trunkLimits; // trunk GUID (low half) -> bags
@@ -285,6 +301,7 @@ uint32_t LimitSlotCount(const TrunkTier& tier, uint32_t count) {
 }
 
 uint8_t HookGetInventoryItem(int inventory, const uint64_t* guid, void* out) {
+    DetourGuard guard;
     uint8_t ok = g_origGetInventoryItem(inventory, guid, out);
     if (!ok || !guid || !out) return ok;
     uint32_t itemHash = 0;
@@ -300,6 +317,7 @@ uint8_t HookGetInventoryItem(int inventory, const uint64_t* guid, void* out) {
 }
 
 uint32_t HookHasSlotCount(uint32_t categoryHash, uint32_t arg1) {
+    DetourGuard guard;
     uint32_t count = g_origHasSlotCount(categoryHash, arg1);
     for (const auto& tier : TRUNK_TIERS) {
         if (tier.categoryHash == categoryHash) return LimitSlotCount(tier, count);
@@ -308,6 +326,7 @@ uint32_t HookHasSlotCount(uint32_t categoryHash, uint32_t arg1) {
 }
 
 uint8_t HookHasSlotInfo(uint32_t categoryHash, int32_t index, uint32_t* out, uint32_t arg3) {
+    DetourGuard guard;
     for (size_t t = 0; t < TIER_COUNT; ++t) {
         if (TRUNK_TIERS[t].categoryHash != categoryHash) continue;
         if (g_patched[t].active.load(std::memory_order_acquire) && index >= 0 && index < MAX_SLOTS) {
@@ -320,6 +339,7 @@ uint8_t HookHasSlotInfo(uint32_t categoryHash, int32_t index, uint32_t* out, uin
 
 // This one fills a script array straight from the category and skips HasSlotCount, so we trim the array ourselves.
 uint8_t HookCompatibleSlots(uint32_t itemHash, uint8_t** outArray, uint32_t arg2) {
+    DetourGuard guard;
     uint8_t ok = g_origCompatibleSlots(itemHash, outArray, arg2);
     if (!ok || !outArray || !*outArray) return ok;
     for (const auto& tier : TRUNK_TIERS) {
@@ -343,6 +363,7 @@ uint8_t HookCompatibleSlots(uint32_t itemHash, uint8_t** outArray, uint32_t arg2
 
 // The number in the trunk prompt. It's also the only place where we get the car and its trunk together.
 int HookTrunkCapacity(uint8_t* vehicle) {
+    DetourGuard guard;
     int capacity = g_origTrunkCapacity(vehicle);
     if (!vehicle) return capacity;
 
@@ -352,11 +373,16 @@ int HookTrunkCapacity(uint8_t* vehicle) {
     uint32_t categoryHash = 0, classHash = 0;
     uint16_t used = 0, slots = 0;
     if (container) {
+        uint8_t contBuf[0x40];
         uint8_t *item = nullptr, *category = nullptr;
-        if (!Read(container + 0x10, used) || !Read(container + 0x20, guid) || !Read(container + 0x38, item) || !item ||
-            !Read(item, category) || !category || !Read(category, categoryHash) || !Read(category + 0x20, slots)) {
-            return capacity;
-        }
+        uint8_t catBuf[0x24];
+        if (!Read(container, contBuf)) return capacity;
+        memcpy(&used, contBuf + 0x10, sizeof(used));
+        memcpy(&guid, contBuf + 0x20, sizeof(guid));
+        memcpy(&item, contBuf + 0x38, sizeof(item));
+        if (!item || !Read(item, category) || !category || !Read(category, catBuf)) return capacity;
+        memcpy(&categoryHash, catBuf + 0x00, sizeof(categoryHash));
+        memcpy(&slots, catBuf + 0x20, sizeof(slots));
         guid.low = _rotl64(guid.low, 32); // scripts see the two halves swapped
     } else {
         // A car nobody has opened yet has no trunk container, only a class.
@@ -367,11 +393,24 @@ int HookTrunkCapacity(uint8_t* vehicle) {
 
     for (const auto& tier : TRUNK_TIERS) {
         if (categoryHash ? tier.categoryHash != categoryHash : tier.vehicleClassHash != classHash) continue;
-        int bags = BagsForModel(vehicle, tier);
+        int bags = tier.vanillaBags;
         if (container) {
-            RememberTrunk(guid.low, bags);
-            bags = BagsForTrunk(tier, guid.low, used);
+            bool found = false;
+            AcquireSRWLockShared(&g_trunkLimitLock);
+            auto it = g_trunkLimits.find(guid.low);
+            if (it != g_trunkLimits.end()) {
+                bags = it->second;
+                found = true;
+            }
+            ReleaseSRWLockShared(&g_trunkLimitLock);
+            if (!found) {
+                bags = BagsForModel(vehicle, tier);
+                RememberTrunk(guid.low, bags);
+            }
+            // Never hide bags that are already in there, even if the player lowered the number.
+            bags = std::max(bags, std::min(static_cast<int>(used), MAX_BAGS));
         } else {
+            bags = BagsForModel(vehicle, tier);
             slots = static_cast<uint16_t>(g_origHasSlotCount(tier.categoryHash, 0));
         }
         // The game already took off the space used by other things in the trunk, so subtract instead of replacing.
@@ -442,6 +481,33 @@ bool ApplyPatches() {
     return ok;
 }
 
+void RemoveHooks() {
+    for (int id : g_vhHookIds) hookRemove(id);
+    g_vhHookIds.clear();
+
+    if (!g_mhHookTargets.empty() || g_mhInitialized) {
+        for (void* target : g_mhHookTargets) {
+            MH_DisableHook(target);
+            MH_RemoveHook(target);
+        }
+        g_mhHookTargets.clear();
+
+        for (int i = 0; i < 2000; ++i) {
+            if (g_callsInFlight.load(std::memory_order_acquire) == 0) break;
+            Sleep(1);
+        }
+        if (g_callsInFlight.load(std::memory_order_acquire) != 0) {
+            HMODULE pinned = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               reinterpret_cast<LPCWSTR>(&RemoveHooks), &pinned);
+            LogLine("A hook detour is still running during unload; keeping module pinned in memory.");
+        } else if (g_mhInitialized) {
+            MH_Uninitialize();
+            g_mhInitialized = false;
+        }
+    }
+}
+
 void RestoreAll() {
     for (auto& patch : g_patched) {
         patch.active.store(false, std::memory_order_release);
@@ -451,6 +517,7 @@ void RestoreAll() {
         memWrite(patch.category + 0x18, &patch.vanillaSlots, sizeof(patch.vanillaSlots));
         patch.category = nullptr;
     }
+    RemoveHooks();
 }
 
 std::string Hex(const uint8_t (&bytes)[16]) {
@@ -489,34 +556,74 @@ bool InstallHooks() {
         return false;
     }
 
+    char hookBuild[128] = {};
+    getHookBuild(hookBuild, sizeof(hookBuild));
+    bool useViceHook = getHookFeature("hookInstall") > 0;
+    bool allowFallback = !useViceHook && (getHookFeature("memRead") > 0 || strstr(hookBuild, "(VISE)") != nullptr);
+    if (!useViceHook && !allowFallback) {
+        LogLine("ViceHook hookInstall is unavailable (build: %s).", hookBuild[0] ? hookBuild : "unknown");
+        return false;
+    }
+    if (!useViceHook) {
+        LogLine("Using built-in MinHook fallback (ViceHook.dll hookInstall unavailable).");
+        if (!g_mhInitialized) {
+            MH_STATUS st = MH_Initialize();
+            if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
+                LogLine("Couldn't initialize MinHook (status %d).", static_cast<int>(st));
+                return false;
+            }
+            g_mhInitialized = true;
+        }
+    }
+
     auto find = [base](const char* name, uintptr_t rva, const uint8_t (&expected)[16], auto& function) {
         uint8_t bytes[16] = {};
         if (!CheckFunction(name, base + rva, expected, bytes)) return false;
         function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(base + rva);
         return true;
     };
-    auto hook = [base](const char* name, uintptr_t rva, const uint8_t (&expected)[16], auto* detour, auto& original) {
+    auto hook = [base, useViceHook](const char* name, uintptr_t rva, const uint8_t (&expected)[16], auto* detour,
+                                    auto& original) {
         uint8_t bytes[16] = {};
         if (!CheckFunction(name, base + rva, expected, bytes)) return false;
-        if (hookInstall(g_module, base + rva, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original), bytes,
-                        sizeof(bytes)) > 0) {
+        if (useViceHook) {
+            int id = hookInstall(g_module, base + rva, reinterpret_cast<void*>(detour),
+                                 reinterpret_cast<void**>(&original), bytes, sizeof(bytes));
+            if (id > 0) {
+                g_vhHookIds.push_back(id);
+                return true;
+            }
+            LogLine("Couldn't hook the %s function. Another mod is using it, or Realistic Trunks is installed twice.",
+                    name);
+            return false;
+        }
+        MH_STATUS st = MH_CreateHook(base + rva, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original));
+        if (st == MH_OK) {
+            st = MH_EnableHook(base + rva);
+            if (st != MH_OK) MH_RemoveHook(base + rva);
+        }
+        if (st == MH_OK) {
+            g_mhHookTargets.push_back(base + rva);
             return true;
         }
-        LogLine("Couldn't hook the %s function. Another mod is using it, or Realistic Trunks is installed twice.", name);
+        LogLine("Couldn't hook the %s function with MinHook (status %d).", name, static_cast<int>(st));
         return false;
     };
 
-    return find("script array", RVA_SCRIPT_ARRAY_SET, EXPECTED_SCRIPT_ARRAY_SET, g_scriptArraySet) &&
-           find("model entry", RVA_MODEL_ENTRY, EXPECTED_MODEL_ENTRY, g_modelEntry) &&
-           find("trunk container", RVA_VEHICLE_TRUNK_CONTAINER, EXPECTED_TRUNK_CONTAINER, g_trunkContainer) &&
-           hook("slot count", RVA_INNER_HAS_SLOT_COUNT, EXPECTED_HAS_SLOT_COUNT, HookHasSlotCount, g_origHasSlotCount) &&
-           hook("slot info", RVA_INNER_HAS_SLOT_INFO, EXPECTED_HAS_SLOT_INFO, HookHasSlotInfo, g_origHasSlotInfo) &&
-           hook("compatible slots", RVA_INNER_COMPATIBLE_SLOTS, EXPECTED_COMPATIBLE_SLOTS, HookCompatibleSlots,
-                g_origCompatibleSlots) &&
-           hook("inventory item", RVA_INNER_GET_INVENTORY_ITEM, EXPECTED_GET_INVENTORY_ITEM, HookGetInventoryItem,
-                g_origGetInventoryItem) &&
-           hook("trunk capacity", RVA_VEHICLE_TRUNK_CAPACITY, EXPECTED_TRUNK_CAPACITY, HookTrunkCapacity,
-                g_origTrunkCapacity);
+    bool ok = find("script array", RVA_SCRIPT_ARRAY_SET, EXPECTED_SCRIPT_ARRAY_SET, g_scriptArraySet) &&
+              find("model entry", RVA_MODEL_ENTRY, EXPECTED_MODEL_ENTRY, g_modelEntry) &&
+              find("trunk container", RVA_VEHICLE_TRUNK_CONTAINER, EXPECTED_TRUNK_CONTAINER, g_trunkContainer) &&
+              hook("slot count", RVA_INNER_HAS_SLOT_COUNT, EXPECTED_HAS_SLOT_COUNT, HookHasSlotCount,
+                   g_origHasSlotCount) &&
+              hook("slot info", RVA_INNER_HAS_SLOT_INFO, EXPECTED_HAS_SLOT_INFO, HookHasSlotInfo, g_origHasSlotInfo) &&
+              hook("compatible slots", RVA_INNER_COMPATIBLE_SLOTS, EXPECTED_COMPATIBLE_SLOTS, HookCompatibleSlots,
+                   g_origCompatibleSlots) &&
+              hook("inventory item", RVA_INNER_GET_INVENTORY_ITEM, EXPECTED_GET_INVENTORY_ITEM, HookGetInventoryItem,
+                   g_origGetInventoryItem) &&
+              hook("trunk capacity", RVA_VEHICLE_TRUNK_CAPACITY, EXPECTED_TRUNK_CAPACITY, HookTrunkCapacity,
+                   g_origTrunkCapacity);
+    if (!ok) RemoveHooks();
+    return ok;
 }
 
 void ScriptMain() {
@@ -525,9 +632,11 @@ void ScriptMain() {
     DeleteFileA(g_logPath.c_str());
     char runner[256] = {};
     getLayerName(runner, sizeof(runner));
+    char hookBuild[128] = {};
+    getHookBuild(hookBuild, sizeof(hookBuild));
     uint32_t viceHook = getHookVersion();
-    LogLine("Realistic Trunks " MOD_VERSION ", ViceHook %u.%u.%u, game build %u, %s", viceHook >> 16,
-            (viceHook >> 8) & 0xFF, viceHook & 0xFF, getGameVersion(), runner);
+    LogLine("Realistic Trunks " MOD_VERSION ", ViceHook %u.%u.%u (%s), game build %u, %s", viceHook >> 16,
+            (viceHook >> 8) & 0xFF, viceHook & 0xFF, hookBuild[0] ? hookBuild : "unknown", getGameVersion(), runner);
     LoadConfig();
 
     if (!g_enabled) {
@@ -537,6 +646,7 @@ void ScriptMain() {
         LogLine("Realistic Trunks is off. If you report this, please send this file and ViceHook.log.");
         showNotification("Realistic Trunks couldn't start, see RealisticTrunks.log");
     } else if (!ApplyPatches()) {
+        RestoreAll();
         showNotification("Realistic Trunks couldn't start, see RealisticTrunks.log");
     } else {
         showNotification("Realistic Trunks " MOD_VERSION " loaded");
