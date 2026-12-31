@@ -48,13 +48,17 @@ constexpr size_t TIER_COUNT = sizeof(TRUNK_TIERS) / sizeof(TRUNK_TIERS[0]);
 constexpr uint32_t DEFAULT_CATEGORY = 0x7A36C7FA; // used by vehicles with no trunk class
 
 constexpr uint32_t NON_BAG_SLOT = 0x1D2757A5;
-constexpr uint32_t BAG_SLOTS[] = {
+// The slots a stash bag fits into. The first 16 are the game's own, from its trunks and stash houses. It has no more for
+// bags, its other slots belong to containers for other things, so the rest are ours.
+constexpr uint32_t BAG_SLOTS[MAX_BAGS] = {
     0x334BDC73, 0x4161789E, 0x487186BE, 0x56FC23D3, 0x69D54985, 0x7A26EA28,
-    0x7B950A03, 0x81BF8242, 0xA4F5BFC9, 0xA62B4B19, 0xA9B06639, 0xB566E0AB,
-    0xB899EFF6, 0xC2B8984D, 0xD5F03EBC, 0xDEED3C7C, 0xED23D8E9, 0xF0E9F4AF,
-    0xF2B8DB4E, 0xFC658BA6, 0x2A0DE6F6, 0x42ED18B0, 0x43F4A28F, 0x5524BD1F,
-    0x5AEDB49F, 0x613ADD1B, 0x0082F6E2, 0x018917F9, 0x0E372F49
+    0x81BF8242, 0xA4F5BFC9, 0xA62B4B19, 0xB566E0AB, 0xB899EFF6, 0xDEED3C7C,
+    0xED23D8E9, 0xF2B8DB4E, 0x5AEDB49F, 0x0082F6E2,
+    0x52540011, 0x52540012, 0x52540013, 0x52540014, 0x52540015, 0x52540016,
+    0x52540017, 0x52540018, 0x52540019
 };
+constexpr uint32_t STASH_BAG = 0x6A8078FE;
+constexpr int MAX_BAG_FITS = 64;
 
 struct HasSlotEntry {
     uint32_t slotHash;
@@ -73,6 +77,11 @@ constexpr uint32_t GAME_BUILD = 1794606036; // PE timestamp of 1.0.2.1
 // Offsets into game_scarlett_master.exe, with the first bytes each function should have.
 constexpr uintptr_t RVA_ITEM_DATABASE_PTR = 0x0ABB75A0;
 constexpr uintptr_t RVA_LOOKUP_ITEM       = 0x0138C5C0;
+
+constexpr uintptr_t RVA_FIND_ITEM = 0x00B1ED80;
+constexpr uint8_t EXPECTED_FIND_ITEM[16] = {
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xD6, 0x48, 0x89, 0xCF, 0xE8, 0x80, 0xFB, 0xE1, 0xFF
+};
 
 constexpr uintptr_t RVA_INNER_HAS_SLOT_COUNT = 0x05DC35B0;
 constexpr uint8_t EXPECTED_HAS_SLOT_COUNT[16] = {
@@ -125,6 +134,7 @@ TrunkCapacityFn g_origTrunkCapacity = nullptr;
 TrunkContainerFn g_trunkContainer = nullptr;
 ScriptArraySetFn g_scriptArraySet = nullptr;
 ModelEntryFn g_modelEntry = nullptr;
+LookupItemFn g_findItem = nullptr;
 
 struct PatchedTier {
     uint8_t* category = nullptr;
@@ -137,6 +147,15 @@ struct PatchedTier {
     std::atomic<bool> active{false};
 };
 PatchedTier g_patched[TIER_COUNT];
+
+struct PatchedBag {
+    uint8_t* category = nullptr;
+    uint64_t vanillaFits = 0;
+    uint16_t vanillaCount = 0;
+    uint16_t vanillaCapacity = 0;
+    uint32_t fits[MAX_BAG_FITS] = {};
+};
+PatchedBag g_bag;
 
 HMODULE g_module = nullptr;
 std::string g_baseDir;
@@ -463,6 +482,29 @@ bool PatchTier(size_t t, uint8_t* category) {
     return true;
 }
 
+// The bag has a list of its own with the slots it fits into. Without our slots in it the game refuses to put a bag there.
+bool PatchBag(uint8_t* bag) {
+    uint8_t* category = nullptr;
+    if (!bag || !Read(bag, category) || !category || !Read(category + 0x28, g_bag.vanillaFits) ||
+        !Read(category + 0x30, g_bag.vanillaCount) || !Read(category + 0x32, g_bag.vanillaCapacity)) {
+        return false;
+    }
+    if (!g_bag.vanillaFits || g_bag.vanillaCount == 0 || g_bag.vanillaCount > MAX_BAG_FITS - MAX_BAGS) return false;
+    if (!memRead(reinterpret_cast<void*>(g_bag.vanillaFits), g_bag.fits, g_bag.vanillaCount * sizeof(uint32_t))) {
+        return false;
+    }
+    // Has to be sorted as well.
+    uint32_t* end = std::copy(std::begin(BAG_SLOTS), std::end(BAG_SLOTS), g_bag.fits + g_bag.vanillaCount);
+    std::sort(g_bag.fits, end);
+    end = std::unique(g_bag.fits, end);
+
+    g_bag.category = category;
+    uint64_t newFits = reinterpret_cast<uint64_t>(g_bag.fits);
+    uint16_t newCount = static_cast<uint16_t>(end - g_bag.fits);
+    return memWrite(category + 0x28, &newFits, sizeof(newFits)) && memWrite(category + 0x30, &newCount, sizeof(newCount)) &&
+           memWrite(category + 0x32, &newCount, sizeof(newCount));
+}
+
 bool ApplyPatches() {
     size_t size = 0;
     uint8_t* base = static_cast<uint8_t*>(getGameImage(&size));
@@ -472,7 +514,8 @@ bool ApplyPatches() {
         return false;
     }
     auto lookupItem = reinterpret_cast<LookupItemFn>(base + RVA_LOOKUP_ITEM);
-    bool ok = true;
+    bool ok = PatchBag(g_findItem(database, STASH_BAG));
+    if (!ok) LogLine("Couldn't change the stash bag.");
     for (size_t t = 0; t < TIER_COUNT; ++t) {
         if (PatchTier(t, lookupItem(database, TRUNK_TIERS[t].categoryHash))) continue;
         LogLine("Couldn't change the %d-bag trunk.", TRUNK_TIERS[t].vanillaBags);
@@ -516,6 +559,12 @@ void RestoreAll() {
         memWrite(patch.category + 0x22, &patch.vanillaCapacity, sizeof(patch.vanillaCapacity));
         memWrite(patch.category + 0x18, &patch.vanillaSlots, sizeof(patch.vanillaSlots));
         patch.category = nullptr;
+    }
+    if (g_bag.category) {
+        memWrite(g_bag.category + 0x30, &g_bag.vanillaCount, sizeof(g_bag.vanillaCount));
+        memWrite(g_bag.category + 0x32, &g_bag.vanillaCapacity, sizeof(g_bag.vanillaCapacity));
+        memWrite(g_bag.category + 0x28, &g_bag.vanillaFits, sizeof(g_bag.vanillaFits));
+        g_bag.category = nullptr;
     }
     RemoveHooks();
 }
@@ -613,6 +662,7 @@ bool InstallHooks() {
     bool ok = find("script array", RVA_SCRIPT_ARRAY_SET, EXPECTED_SCRIPT_ARRAY_SET, g_scriptArraySet) &&
               find("model entry", RVA_MODEL_ENTRY, EXPECTED_MODEL_ENTRY, g_modelEntry) &&
               find("trunk container", RVA_VEHICLE_TRUNK_CONTAINER, EXPECTED_TRUNK_CONTAINER, g_trunkContainer) &&
+              find("item search", RVA_FIND_ITEM, EXPECTED_FIND_ITEM, g_findItem) &&
               hook("slot count", RVA_INNER_HAS_SLOT_COUNT, EXPECTED_HAS_SLOT_COUNT, HookHasSlotCount,
                    g_origHasSlotCount) &&
               hook("slot info", RVA_INNER_HAS_SLOT_INFO, EXPECTED_HAS_SLOT_INFO, HookHasSlotInfo, g_origHasSlotInfo) &&
